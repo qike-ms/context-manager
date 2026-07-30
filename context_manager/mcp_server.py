@@ -39,6 +39,7 @@ def create_server():
         tool_name: Optional[str] = None,
         tool_call_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Append a turn to the sidecar-owned ContextStore."""
         return _client().append(
@@ -48,6 +49,7 @@ def create_server():
             tool_name=tool_name,
             tool_call_id=tool_call_id,
             metadata=metadata,
+            idempotency_key=idempotency_key,
         )
 
     @server.tool()

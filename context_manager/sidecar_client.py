@@ -32,6 +32,7 @@ class SidecarClient:
         return self.request("GET", "/v1/healthz")
 
     def append(self, session_id: str, **message: Any) -> Dict[str, Any]:
+        """Append a message, optionally once per session-scoped idempotency_key."""
         return self.request("POST", f"/v1/sessions/{session_id}/append", json=message)
 
     def build_outbound(

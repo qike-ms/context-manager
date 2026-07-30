@@ -9,7 +9,7 @@ Public API:
     HermesMemoryBackend — adapter writing into Hermes's SQLite session store.
 """
 
-from .store import ContextEvent, ContextStore, Message, MessageView, SummaryEnvelope, TokenUsage
+from .store import AppendResult, ContextEvent, ContextStore, Message, MessageView, SummaryEnvelope, TokenUsage
 from .compactor import (
     Compactor,
     CompactorConfig,
@@ -43,6 +43,7 @@ from .dcp import (
 
 __all__ = [
     "ContextStore",
+    "AppendResult",
     "ContextEvent",
     "Message",
     "MessageView",

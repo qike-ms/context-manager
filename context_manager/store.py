@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_calls   TEXT,
     tool_call_id TEXT,
     timestamp    REAL NOT NULL,
-    metadata     TEXT
+    metadata     TEXT,
+    idempotency_key TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id);
 
@@ -119,6 +120,14 @@ class Message:
         if self.tool_name and self.role == "tool":
             msg["name"] = self.tool_name
         return msg
+
+
+@dataclass(frozen=True)
+class AppendResult:
+    """Outcome of an idempotent append operation."""
+
+    message_id: int
+    inserted: bool
 
 
 @dataclass
@@ -261,11 +270,17 @@ class ContextStore:
                 ("dropped_by", "TEXT"),
                 ("drop_batch_id", "TEXT"),
                 ("token_estimate", "INTEGER"),
+                ("idempotency_key", "TEXT"),
             ):
                 if name not in msg_cols:
                     self._conn.execute(
                         f"ALTER TABLE messages ADD COLUMN {name} {decl}"
                     )
+            self._conn.execute(
+                """CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_session_idempotency
+                   ON messages(session_id, idempotency_key)
+                   WHERE idempotency_key IS NOT NULL"""
+            )
             sess_cols = {
                 row[1]
                 for row in self._conn.execute("PRAGMA table_info(sessions)").fetchall()
@@ -309,13 +324,13 @@ class ContextStore:
             )
             # Backfill token_estimate for existing rows that have content.
             self._backfill_token_estimates()
-            # Bump schema_version to 5.
+            # Bump schema_version to 6.
             cur_ver = self._conn.execute(
                 "SELECT MAX(version) FROM schema_version"
             ).fetchone()
-            if not cur_ver or (cur_ver[0] or 0) < 5:
+            if not cur_ver or (cur_ver[0] or 0) < 6:
                 self._conn.execute(
-                    "INSERT OR IGNORE INTO schema_version(version) VALUES (5)"
+                    "INSERT OR IGNORE INTO schema_version(version) VALUES (6)"
                 )
 
     def _backfill_token_estimates(self) -> None:
@@ -483,16 +498,33 @@ class ContextStore:
         tool_call_id: Optional[str] = None,
         metadata: Optional[dict] = None,
     ) -> int:
-        """Append a message; auto-creates the session if missing. Returns row id.
+        """Append a message and return its row id."""
+        return self.append_idempotent(
+            session_id,
+            role,
+            content,
+            tool_name=tool_name,
+            tool_calls=tool_calls,
+            tool_call_id=tool_call_id,
+            metadata=metadata,
+        ).message_id
 
-        INSERT(messages) + UPDATE(sessions.message_count) are wrapped in a
-        single transaction to keep the counter in sync with reality.
+    def append_idempotent(
+        self,
+        session_id: str,
+        role: str,
+        content: Optional[str] = None,
+        tool_name: Optional[str] = None,
+        tool_calls: Optional[Any] = None,
+        tool_call_id: Optional[str] = None,
+        metadata: Optional[dict] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> AppendResult:
+        """Append once for an optional session-scoped idempotency key.
 
-        If an :class:`OffloadPolicy` is enabled and the new message exceeds
-        the configured token threshold, the full body is spilled to a
-        per-session file and ``content`` is replaced with a head/tail
-        preview before the row is finalized. A ``"offload"`` audit event
-        is emitted.
+        A repeated key returns the original row id without changing session
+        counters, offload state, or audit events. Omitting the key preserves
+        append-only behavior.
         """
         tool_calls_json = (
             json.dumps(tool_calls)
@@ -528,11 +560,21 @@ class ContextStore:
                        (id, source, started_at) VALUES (?, ?, ?)""",
                     (session_id, "dispatcher", time.time()),
                 )
+                if idempotency_key is not None:
+                    existing = self._conn.execute(
+                        """SELECT id FROM messages
+                           WHERE session_id = ? AND idempotency_key = ?""",
+                        (session_id, idempotency_key),
+                    ).fetchone()
+                    if existing is not None:
+                        self._conn.execute("COMMIT")
+                        return AppendResult(message_id=int(existing[0]), inserted=False)
                 cur = self._conn.execute(
                     """INSERT INTO messages
                        (session_id, role, content, tool_name, tool_calls,
-                        tool_call_id, timestamp, metadata, token_estimate)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        tool_call_id, timestamp, metadata, token_estimate,
+                        idempotency_key)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         session_id,
                         role,
@@ -543,6 +585,7 @@ class ContextStore:
                         time.time(),
                         metadata_json,
                         token_estimate,
+                        idempotency_key,
                     ),
                 )
                 message_id = int(cur.lastrowid or 0)
@@ -558,7 +601,7 @@ class ContextStore:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
-            return message_id
+            return AppendResult(message_id=message_id, inserted=True)
 
     def _apply_offload_locked(
         self,

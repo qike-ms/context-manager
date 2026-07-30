@@ -29,6 +29,37 @@ def test_append_and_get_recent(store):
     assert [m.content for m in recent] == ["hello", "hi there", "how are you"]
 
 
+def test_append_idempotent_returns_original_message_without_duplicate(store):
+    first = store.append_idempotent(
+        "session",
+        "user",
+        "run deployment",
+        idempotency_key="opencode:message-1:text",
+    )
+    duplicate = store.append_idempotent(
+        "session",
+        "user",
+        "run deployment",
+        idempotency_key="opencode:message-1:text",
+    )
+
+    assert first.inserted is True
+    assert duplicate.inserted is False
+    assert duplicate.message_id == first.message_id
+    assert [m.content for m in store.get_recent("session")] == ["run deployment"]
+    assert store.list_sessions()[0]["message_count"] == 1
+
+
+def test_append_without_idempotency_key_remains_append_only(store):
+    first = store.append_idempotent("session", "user", "same")
+    second = store.append_idempotent("session", "user", "same")
+
+    assert first.inserted is True
+    assert second.inserted is True
+    assert second.message_id != first.message_id
+    assert len(store.get_recent("session")) == 2
+
+
 def test_connection_returns_live_sqlite_connection(store):
     conn = store.connection()
     assert conn.execute("SELECT 1").fetchone()[0] == 1

@@ -42,8 +42,8 @@ async def test_sidecar_append_build_compress_and_deactivate(sidecar_client):
         f"/v1/sessions/{sid}/append",
         json={"role": "assistant", "content": "findings"},
     )
-    assert r1.json()["message_id"] == 1
-    assert r2.json()["message_id"] == 2
+    assert r1.json() == {"message_id": 1, "inserted": True}
+    assert r2.json() == {"message_id": 2, "inserted": True}
 
     built = await sidecar_client.post(
         f"/v1/sessions/{sid}/build_outbound",
@@ -88,6 +88,27 @@ async def test_sidecar_append_build_compress_and_deactivate(sidecar_client):
     )
     assert rebuilt.json()["placeholder_count"] == 0
     assert rebuilt.json()["messages"][0]["content"] == "[#1] research phase"
+
+
+@pytest.mark.asyncio
+async def test_sidecar_append_is_idempotent_and_advances_user_turn_once(sidecar_client):
+    sid = "opencode:restart-safe"
+    body = {
+        "role": "user",
+        "content": "deploy now",
+        "idempotency_key": "message-1:text",
+    }
+
+    first = await sidecar_client.post(f"/v1/sessions/{sid}/append", json=body)
+    duplicate = await sidecar_client.post(f"/v1/sessions/{sid}/append", json=body)
+
+    assert first.json() == {"message_id": 1, "inserted": True}
+    assert duplicate.json() == {"message_id": 1, "inserted": False}
+    store = sidecar_client._transport.app.state.context_store
+    assert len(store.get_recent(sid)) == 1
+    assert store.list_sessions()[0]["message_count"] == 1
+    state = sidecar_client._transport.app.state.dcp._get_state(sid)
+    assert state["turn"] == 1
 
 
 @pytest.mark.asyncio

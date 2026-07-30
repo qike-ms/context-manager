@@ -4,6 +4,23 @@ Status: proposed
 
 Related issues: #21, #23
 
+## Research completed
+
+First-party client research is complete and pinned:
+
+- [OpenCode context accuracy](client-context-accuracy-opencode.md) —
+  `anomalyco/opencode@5d0f86606ac30690f79f0a6a9f41a1f49fe95d0b`.
+- [Pi context accuracy](client-context-accuracy-pi.md) —
+  `badlogic/pi-mono@71efc6f0c1909874ec8c944637a9ae7fc0e2d508`.
+- [Codex context accuracy](client-context-accuracy-codex.md) —
+  `openai/codex@6219b7c40fc9c702c0aef9964e72b492558f60e4`.
+
+The shared conclusion is that native lifecycle records are stronger evidence
+than model-visible prose, while every client's native compaction is lossy.
+OpenCode and Pi offer useful capture hooks but should start in shadow mode.
+Codex exposes no supported final-history replacement hook and must remain a
+read-only/additive integration.
+
 ## Problem statement
 
 A production user stopped using context-manager after observing a model act as
@@ -186,6 +203,34 @@ If a host cannot preserve roles safely, context-manager should fail open to the
 host's native history instead of flattening assistant/tool content into user
 messages.
 
+### Durable action evidence ledger
+
+Store action attempts independently of model history and free-form summaries.
+The ledger is keyed by client, session, action/task identity, and attempt/call
+identity. It records monotonic transitions and evidence locators:
+
+```text
+proposed -> requested -> started -> succeeded | failed | cancelled | unknown
+```
+
+Assistant prose and generated summaries may annotate a record but cannot create
+a terminal success. Missing settlement, synthetic `aborted` output, truncated
+tool output, or evidence removed by compaction yields `unknown` or a weaker
+terminal state—never `succeeded`.
+
+### Client operating modes
+
+- **OpenCode:** shadow capture from rich durable history and transform hooks;
+  do not mutate provider-bound context until the benchmark passes. The public
+  hooks do not expose the exact final serialized provider payload, so tests need
+  an internal/transport capture seam.
+- **Pi:** shadow capture at `context` and `before_provider_request`; rebuild
+  minimal durable adapter state after reload. Native compaction drops tool-result
+  IDs, names, and error flags from summary input, so completion evidence must
+  live outside summaries.
+- **Codex:** read canonical rollouts and typed lifecycle events; allow additive
+  audit context through supported hooks only. Do not replace outbound history.
+
 ## Root-cause investigation
 
 1. Recover the failing session, if still available, from the original client
@@ -290,15 +335,62 @@ passes the benchmark with zero false completion claims across repeated runs.
 
 ## Proposed implementation sequence
 
-1. Add capture/shadow mode and a deterministic pre/post assembly diff.
-2. Add action-state/evidence annotations to test fixtures and summary contracts.
-3. Stop role flattening in OpenCode, or disable replacement when roles cannot be
-   represented safely.
-4. Add token-budgeted recent-tail assembly with current-goal and correction
+1. Add durable idempotency to sidecar append so adapter restarts cannot duplicate
+   previously mirrored client messages.
+2. Add a shadow-capture API that records source role, source message/part ID,
+   tool/call identity, lifecycle status, and a bounded content digest without
+   replacing native history.
+3. Implement the action evidence ledger and monotonic transition validator.
+4. Add the shared false-completion fixture and reducers for OpenCode, Pi, and
+   Codex native event formats.
+5. Put OpenCode and Pi adapters in shadow-only mode by default; remove unsafe
+   role flattening from any future replacement path.
+6. Keep Codex read-only/additive; do not add automatic replacement.
+7. Add action-state/evidence annotations to compaction summary contracts and
+   reject summaries that upgrade certainty without evidence.
+8. Add token-budgeted recent-tail assembly with current-goal and correction
    protection.
-5. Add conflict, duplicate, and stale-summary diagnostics (`ctx doctor`).
-6. Complete the OpenCode, Pi, and Codex research tasks.
-7. Run the shared benchmark before re-enabling automatic replacement.
+9. Add conflict, duplicate, and stale-summary diagnostics (`ctx doctor`).
+10. Run the shared benchmark before considering automatic replacement.
+
+## Ordered implementation slices
+
+### Slice 1 — Idempotent durable append
+
+Add an optional caller-supplied idempotency key to `ContextStore.append` and the
+sidecar append endpoint. A duplicate `(session_id, idempotency_key)` returns the
+original message ID without inserting, incrementing `message_count`, repeating
+offload, or advancing the DCP user-turn counter. This directly closes the
+verified restart-duplication mechanism and is backward compatible for callers
+that omit the key.
+
+### Slice 2 — Shadow observations
+
+Persist bounded, redacted observations at named boundaries without changing the
+outbound prompt. Include client/source revision and provenance; never store raw
+reasoning, credentials, or unrestricted provider payloads.
+
+### Slice 3 — Action evidence ledger
+
+Add typed action attempts and evidence records with monotonic transition rules.
+Reducers may preserve or weaken certainty; only positive settlement evidence can
+create `succeeded`.
+
+### Slice 4 — Shared benchmark and client reducers
+
+Implement the ten-case fixture and client-specific reducers. Compare native
+evidence, shadow observations, compaction output, and final classifications.
+
+### Slice 5 — Adapter policy
+
+Default OpenCode and Pi to shadow mode and remove automatic replacement until
+the gate passes. Codex remains read-only/additive by design.
+
+### Slice 6 — Compaction and progressive context
+
+Make summaries evidence-aware, retain corrections/current mission, add
+token-budgeted assembly, progressive disclosure, conflict detection, and
+`ctx doctor` diagnostics.
 
 ## Acceptance criteria
 

@@ -68,6 +68,7 @@ def create_app(
         tool_calls: Optional[Any] = None
         tool_call_id: Optional[str] = None
         metadata: Optional[Dict[str, Any]] = None
+        idempotency_key: Optional[str] = None
 
     class BuildOutboundRequest(BaseModel):
         recent_n: int = Field(default=200, ge=1)
@@ -106,14 +107,14 @@ def create_app(
         return {"ok": True, "version": __version__, "db_path": str(store.db_path)}
 
     @app.post("/v1/sessions/{session_id}/append")
-    def append(session_id: str, req: AppendRequest) -> Dict[str, int]:
+    def append(session_id: str, req: AppendRequest) -> Dict[str, Any]:
         content = req.content
         if content is not None and not isinstance(content, str):
             import json
 
             content = json.dumps(content, ensure_ascii=False)
         with lock:
-            mid = store.append(
+            result = store.append_idempotent(
                 session_id,
                 req.role,
                 content,
@@ -121,10 +122,11 @@ def create_app(
                 tool_calls=req.tool_calls,
                 tool_call_id=req.tool_call_id,
                 metadata=req.metadata,
+                idempotency_key=req.idempotency_key,
             )
-            if req.role == "user":
+            if req.role == "user" and result.inserted:
                 dcp.note_user_turn(session_id)
-        return {"message_id": mid}
+        return {"message_id": result.message_id, "inserted": result.inserted}
 
     @app.post("/v1/sessions/{session_id}/build_outbound")
     def build_outbound(session_id: str, req: BuildOutboundRequest) -> Dict[str, Any]:

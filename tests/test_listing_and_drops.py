@@ -359,9 +359,12 @@ def test_schema_migration_idempotent(tmp_path):
     cols_s = {r[1] for r in s._conn.execute("PRAGMA table_info(sessions)").fetchall()}
     assert "context_events" in tables
     assert "token_estimate" in cols_m
+    assert "idempotency_key" in cols_m
     assert {"dropped_at", "dropped_by", "drop_batch_id"} <= cols_m
     assert "model" in cols_s
     assert "summary_envelope" in cols_s
+    version = s._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+    assert version == 6
     assert s.get_summary("s1") == "legacy summary"
     assert s.get_summary_envelope("s1") is None
     # Backfilled for the legacy row
