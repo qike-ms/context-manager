@@ -10,6 +10,44 @@
 
 **Design:** `docs/research/context-assembly-accuracy-plan.md`
 
+**Mandatory prerequisite:** Implement and validate
+`docs/testing/context-manager-evaluation-protocol.md` before Task 2 or any other
+context-mutating behavior. Gate 0 (evaluator validity) and Gate 1 (shadow
+request equivalence) must pass first. Every later task must add benchmark cases
+and pass its applicable gates before merge or deployment.
+
+---
+
+### Task 0: Build the evaluator and establish native baselines
+
+**Objective:** Make failures observable and measurable before changing context
+behavior.
+
+**Files:**
+- Create: `context_manager/evaluation/schema.py`
+- Create: `context_manager/evaluation/scorer.py`
+- Create: `context_manager/evaluation/bundle.py`
+- Create: `tests/fixtures/context_accuracy/`
+- Create: `tests/evaluation/test_schema.py`
+- Create: `tests/evaluation/test_scorer.py`
+- Create: `tests/evaluation/test_failure_localization.py`
+- Use: `docs/testing/context-manager-evaluation-protocol.md`
+
+**Steps:**
+1. Encode the action-state oracle and evidence types.
+2. Add deterministic fixtures, including deliberate corruption for every failure
+   reason code.
+3. Implement safety metrics and failure localization without using model prose as
+   execution evidence.
+4. Add redacted forensic-bundle generation and completeness validation.
+5. Record pinned native baselines for OpenCode, Pi, and Codex.
+6. Prove NATIVE and SHADOW final requests are canonically identical.
+7. Publish a machine-readable report and pass Gates 0–1.
+
+**Stop condition:** No subsequent behavior implementation starts if any capture
+point is missing, any divergence is unclassified, or shadow mode alters native
+provider input.
+
 ---
 
 ### Task 1: Make sidecar append idempotent across adapter restarts
@@ -168,6 +206,10 @@
 
 ## Release gate
 
+- Gate 0 (evaluator validity) and Gate 1 (shadow equivalence) pass before any
+  post-idempotency context behavior is implemented or deployed.
+- Every run produces a complete forensic bundle and first-divergence reason; an
+  unclassified divergence is a release blocker.
 - Zero false completed-action claims across repeated runs.
 - Zero cross-session bleed.
 - Exact role/order and call/result pairing where the client supports them.

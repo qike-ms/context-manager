@@ -335,6 +335,12 @@ passes the benchmark with zero false completion claims across repeated runs.
 
 ## Proposed implementation sequence
 
+0. **Implement and validate the evaluation protocol first.** No further context-
+   mutating behavior work may start until Gate 0 (evaluator validity) and Gate 1
+   (shadow equivalence) in
+   [`docs/testing/context-manager-evaluation-protocol.md`](../testing/context-manager-evaluation-protocol.md)
+   pass. All subsequent slices must add fixtures and pass the applicable gates
+   before they can be merged or deployed.
 1. Add durable idempotency to sidecar append so adapter restarts cannot duplicate
    previously mirrored client messages.
 2. Add a shadow-capture API that records source role, source message/part ID,
