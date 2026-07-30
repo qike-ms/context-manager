@@ -89,29 +89,48 @@ PACIFICO Yokohama Conference Center
 1-1-1 Minatomirai, Nishi-ku, Yokohama, Kanagawa Prefecture, 220-0012
 ```
 
-### Applicable principles
+### Ten applicable recommendations
 
-1. **Progressive disclosure over permanent bulk context.** The source recommends
-   loading detailed skills and references only when needed (approximately
-   03:21–03:53). Context-manager should assemble a small authoritative core,
-   relevant retrieved material, and a recent verbatim tail.
-2. **Self-describing interfaces over repeated prompt tutorials.** Tool schemas
-   should encode states and invariants directly (approximately 02:34–03:10 and
-   03:56–04:14). Action state belongs in typed fields, not free-text convention.
-3. **Detect conflicts instead of forcing the model to reconcile them.** The
-   source highlights contradictions among system instructions, skills, and user
-   requests (approximately 01:04–01:30). Assembly should report authority and
-   resolve duplicates deterministically.
-4. **Keep only real hard rules.** Safety and correctness invariants remain hard;
-   taste and style become rubrics or local guidance (approximately 02:03–02:33
-   and 07:11–07:40).
-5. **Use artifacts and rubrics, not prose alone.** Code, tests, immutable diffs,
-   and evaluation rubrics can carry more reliable context than narrative claims
-   (approximately 04:31–05:03).
-6. **Add a context doctor.** Inspired by the source's discussion of `/doctor`
-   (approximately 08:01), expose duplicates, conflicts, role rewrites, hidden
-   injections, stale summaries, truncation, and token cost before enabling an
-   adapter.
+1. **Replace fixed message counts with token- and relevance-based assembly.**
+   Assemble pinned invariants, the current goal, unresolved decisions, relevant
+   retrieved context, and a token-budgeted recent tail. Do not let a fixed row
+   count retain a stale claim while omitting its later correction.
+2. **Use progressive disclosure instead of permanent bulk context.** The source
+   recommends loading detailed skills and references only when needed
+   (approximately 03:21–03:53). Keep a small authoritative manifest and retrieve
+   individual context bundles on demand.
+3. **Preserve authority and provenance.** Retain original role, source, stable
+   identifier, trust class, timestamp, and whether content is active instruction,
+   historical reference, untrusted data, or a derived summary. Never flatten
+   assistant or tool content into apparently user-authored facts.
+4. **Detect contradictory and duplicate instructions.** The source highlights
+   conflicts among system instructions, skills, and user requests
+   (approximately 01:04–01:30). Resolve authority deterministically and emit a
+   conflict record rather than asking the model to average incompatible rules.
+5. **Put tool semantics in self-describing interfaces.** Tool schemas should
+   encode states and invariants directly (approximately 02:34–03:10 and
+   03:56–04:14). Remove repeated tool tutorials from global prompts and load
+   detailed examples only when needed or after an error.
+6. **Expose model-visible context IDs progressively.** Keep stable IDs in
+   metadata, but avoid prefixing every normal message with an ID. Reveal a
+   compact range/index when compression is needed, and allow semantic spans such
+   as a completed subtask to resolve deterministically to stored message IDs.
+7. **Separate hard safety invariants from judgment guidance.** Keep hard rules
+   for concrete safety and correctness failures; express taste and style as
+   rubrics or local guidance (approximately 02:03–02:33 and 07:11–07:40).
+8. **Retrieve typed artifacts and rubrics, not prose alone.** Index code, tests,
+   immutable diffs, designs, decisions, preferences, procedures, and safety
+   rules as typed references. Code and evaluation rubrics can carry more
+   reliable context than narrative claims (approximately 04:31–05:03).
+9. **Make compaction and memory promotion mission-aware.** Preserve the current
+   objective, acceptance criteria, unresolved questions, blockers, and recent
+   user corrections verbatim. Aggressively summarize completed branches, promote
+   durable decisions with provenance, and rescore retained context when the
+   mission changes.
+10. **Add a context doctor.** Inspired by the source's discussion of `/doctor`
+    (approximately 08:01), expose token cost by layer, duplicate/conflicting
+    instructions, role rewrites, hidden injections, stale summaries, truncation,
+    unused context, and compression quality before enabling an adapter.
 
 The lesson is not “delete 80%.” It is to minimize always-on context while
 preserving authority, evidence, and current intent.
