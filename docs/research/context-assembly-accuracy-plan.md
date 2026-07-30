@@ -31,6 +31,12 @@ claim into a verified completed action.
 - The deployed OpenCode adapter converts historical assistant and tool rows into
   synthetic `user` messages. It preserves the original role only in adapter
   metadata, while the model-visible role is `user`.
+- The adapter's mirror path excludes ignored text but does not exclude synthetic
+  text. Native compaction handoffs or other synthetic text can therefore be
+  persisted and replayed as ordinary user-role context.
+- Adapter deduplication is process-local while sidecar rows are durable. An
+  adapter restart can append previously mirrored history again, duplicating and
+  amplifying stale claims.
 - DCP summaries are injected through the system-context transform. They affect
   the model but are not visible as normal persisted chat turns in the OpenCode
   UI.
@@ -58,6 +64,11 @@ claim into a verified completed action.
    authoritative evidence outside the selected slice.
 5. **Session or ordering corruption.** A session-key collision, duplicate
    append, or ordering defect could have introduced foreign or stale state.
+6. **Synthetic compaction replay.** A stale or incomplete native compaction
+   handoff may have been mirrored and replayed as ordinary user context.
+7. **Restart duplication.** A plugin restart may have reset in-memory dedupe
+   while retaining the sidecar database, causing old assertions to be appended
+   again.
 
 These are hypotheses. Do not label any of them “the root cause” until a failing
 turn is reproduced or its exact outbound payload is recovered.
@@ -172,7 +183,9 @@ messages.
    placeholder, tool preview, duplicated row, foreign session, or model output.
 6. Re-run the same turn with native context only and with each transformation
    independently enabled.
-7. Preserve the minimized fixture in a redacted regression test.
+7. Simulate an adapter restart against the same durable sidecar database and
+   check for duplicate rows and increased prompt weight.
+8. Preserve the minimized fixture in a redacted regression test.
 
 Until this is complete, keep automatic context replacement disabled for affected
 clients or run it in shadow mode that records diffs without changing prompts.
@@ -195,6 +208,10 @@ exact integration boundary available to context-manager.
   accuracy fixture.
 - Test whether synthetic user rows alter the model's interpretation of
   assistant claims and tool results.
+- Verify that native compaction/synthetic text is not mirrored as ordinary
+  user-authored context.
+- Restart the adapter against a persistent sidecar database and verify
+  idempotent append behavior.
 - Define a supported fail-open path and a shadow-only mode.
 
 ### Pi
