@@ -10,6 +10,7 @@ Session key is opaque text — callers (e.g. agent-dispatcher) compose it from
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -228,6 +229,13 @@ def _safe_preview(text: Optional[str], n: int) -> Optional[str]:
     return text[:n]
 
 
+def _finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("non-finite event metadata")
+    return value
+
+
 class ContextStore:
     """SQLite-backed conversation store.
 
@@ -248,6 +256,7 @@ class ContextStore:
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
+            self._db_encoding = self._conn.execute("PRAGMA encoding").fetchone()[0]
             self._apply_migrations()
             self._offload_policy: OffloadPolicy = OffloadPolicy()
         except BaseException:
@@ -387,6 +396,15 @@ class ContextStore:
                 (int(est), rid),
             )
 
+    def _checked_write(self, sql: str, params: Tuple, *, expected: int = 1) -> sqlite3.Cursor:
+        """RAISE(IGNORE) can silently skip rows and leave lastrowid unchanged."""
+        cur = self._conn.execute(sql, params)
+        if cur.rowcount != expected:
+            raise sqlite3.IntegrityError(
+                f"expected to change {expected} rows, changed {cur.rowcount}"
+            )
+        return cur
+
     # ---------- events ----------
     def _record_event_locked(
         self,
@@ -397,23 +415,13 @@ class ContextStore:
         timestamp: Optional[float] = None,
     ) -> int:
         now = time.time() if timestamp is None else timestamp
-        self._conn.execute(
-            """INSERT OR IGNORE INTO sessions
-               (id, source, started_at) VALUES (?, ?, ?)""",
-            (session_id, "dispatcher", now),
+        # Selecting the parent detects ignored session creation even with FKs off.
+        cur = self._checked_write(
+            """INSERT INTO context_events (session_id, event_type, timestamp, metadata)
+               SELECT id, ?, ?, ? FROM sessions WHERE id = ?""",
+            (event_type, now, json.dumps(metadata or {}, allow_nan=False), session_id),
         )
-        cur = self._conn.execute(
-            """INSERT INTO context_events
-               (session_id, event_type, timestamp, metadata)
-               VALUES (?, ?, ?, ?)""",
-            (
-                session_id,
-                event_type,
-                now,
-                json.dumps(metadata or {}),
-            ),
-        )
-        return int(cur.lastrowid or 0)
+        return int(cur.lastrowid)
 
     def record_event(
         self,
@@ -423,7 +431,18 @@ class ContextStore:
     ) -> int:
         """Append an audit event for one session and return its row id."""
         with self._lock:
-            return self._record_event_locked(session_id, event_type, metadata)
+            # A savepoint commits standalone calls but nests inside caller transactions.
+            self._conn.execute("SAVEPOINT record_event")
+            try:
+                self.ensure_session(session_id)
+                rid = self._record_event_locked(session_id, event_type, metadata)
+                self._conn.execute("RELEASE record_event")
+                return rid
+            except BaseException:
+                if self._conn.in_transaction:  # RAISE(ROLLBACK) already ended it.
+                    self._conn.execute("ROLLBACK TO record_event")
+                    self._conn.execute("RELEASE record_event")
+                raise
 
     def iter_events(
         self,
@@ -441,7 +460,8 @@ class ContextStore:
         params.extend([int(limit), int(offset)])
         with self._lock:
             rows = self._conn.execute(
-                "SELECT id, session_id, event_type, timestamp, metadata "
+                # Fetch bytes so malformed TEXT doesn't abort the entire page.
+                "SELECT id, session_id, event_type, timestamp, CAST(metadata AS BLOB) "
                 f"FROM context_events WHERE {where} ORDER BY id ASC LIMIT ? OFFSET ?",
                 tuple(params),
             ).fetchall()
@@ -450,11 +470,15 @@ class ContextStore:
             metadata: dict = {}
             if raw_meta:
                 try:
-                    parsed = json.loads(raw_meta)
+                    parsed = json.loads(
+                        raw_meta.decode(self._db_encoding),
+                        parse_constant=_finite_json_float,
+                        parse_float=_finite_json_float,
+                    )
                     if isinstance(parsed, dict):
                         metadata = parsed
-                except Exception:
-                    metadata = {}
+                except (ValueError, RecursionError):
+                    pass
             out.append(
                 ContextEvent(
                     id=int(rid),
@@ -597,7 +621,7 @@ class ContextStore:
                     if existing is not None:
                         self._conn.execute("COMMIT")
                         return AppendResult(message_id=int(existing[0]), inserted=False)
-                cur = self._conn.execute(
+                cur = self._checked_write(
                     """INSERT INTO messages
                        (session_id, role, content, tool_name, tool_calls,
                         tool_call_id, timestamp, metadata, token_estimate,
@@ -616,8 +640,8 @@ class ContextStore:
                         idempotency_key,
                     ),
                 )
-                message_id = int(cur.lastrowid or 0)
-                self._conn.execute(
+                message_id = int(cur.lastrowid)
+                self._checked_write(
                     "UPDATE sessions SET message_count = message_count + 1 WHERE id = ?",
                     (session_id,),
                 )
@@ -626,8 +650,8 @@ class ContextStore:
                         session_id, message_id, content or "", token_estimate or 0
                     )
                 self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
+            except BaseException:
+                self._conn.rollback()
                 raise
             return AppendResult(message_id=message_id, inserted=True)
 
@@ -641,13 +665,11 @@ class ContextStore:
         """Spill ``content`` to disk and replace the stored row with a preview.
 
         Must be called inside the active write transaction on ``self._lock``.
-        The file write happens before the row update so a crash mid-way still
-        leaves the on-disk file as evidence; the in-DB content is only
-        replaced once the file is durable on disk.
+        Write the file after the checked SQL writes but before commit, so an
+        ignored write cannot leave a spill and a failed spill rolls back the preview.
         """
         policy = self._offload_policy
         path = offload_file_path(policy, session_id, message_id)
-        write_offload_file(path, content)
         preview = build_preview(
             content,
             head_lines=policy.head_lines,
@@ -664,11 +686,11 @@ class ContextStore:
             )
         except Exception:
             preview_tokens = max(1, len(preview) // 4) if preview else 0
-        self._conn.execute(
+        self._checked_write(
             "UPDATE messages SET content = ?, token_estimate = ? WHERE id = ?",
             (preview, preview_tokens, message_id),
         )
-        self._conn.execute(
+        self._checked_write(
             """INSERT OR REPLACE INTO offload_records
                    (message_id, session_id, path, original_tokens,
                     original_lines, original_chars, created_at, deleted)
@@ -696,6 +718,7 @@ class ContextStore:
             },
             timestamp=now,
         )
+        write_offload_file(path, content)
 
     # ---------- offload policy / read API ----------
     def set_offload_policy(self, policy: OffloadPolicy) -> None:
@@ -770,40 +793,33 @@ class ContextStore:
             for r in rows
         ]
 
-    def _cleanup_offloads_for_messages_locked(
+    def _mark_offloads_deleted_locked(
         self, session_id: str, message_ids: List[int]
-    ) -> int:
-        """Remove offload files for hard-deleted message ids. Returns count cleaned."""
+    ) -> List[Path]:
+        """Capture paths before a possible FK cascade; never unlink before commit."""
         if not message_ids:
-            return 0
-        policy = self._offload_policy
+            return []
         placeholders = ",".join("?" for _ in message_ids)
         rows = self._conn.execute(
             f"SELECT message_id, path FROM offload_records "
             f"WHERE session_id = ? AND message_id IN ({placeholders})",
             (session_id, *message_ids),
         ).fetchall()
-        cleaned = 0
-        for mid, path in rows:
-            quarantine_dir = session_dir(policy, session_id)
-            removed = delete_offload_file(
-                Path(path),
-                quarantine=policy.quarantine_on_drop,
-                quarantine_dir=quarantine_dir,
-            )
-            self._conn.execute(
+        for mid, _ in rows:
+            self._checked_write(
                 "UPDATE offload_records SET deleted = 1 WHERE message_id = ?",
                 (int(mid),),
             )
-            if removed:
-                cleaned += 1
-        # We intentionally KEEP the offload_records row (with deleted=1) for
-        # provenance / audit. Foreign keys are NOT enabled on this connection,
-        # so DELETE FROM messages does not cascade. Cleanup ordering in
-        # _hard_delete still puts file removal BEFORE the messages DELETE so
-        # this remains safe even if a future migration enables FK cascade.
-        return cleaned
+        return [Path(path) for _, path in rows]
 
+    def _remove_offload_files_locked(self, session_id: str, paths: List[Path]) -> None:
+        policy = self._offload_policy
+        for path in paths:
+            delete_offload_file(
+                path,
+                quarantine=policy.quarantine_on_drop,
+                quarantine_dir=session_dir(policy, session_id),
+            )
 
     def pop_last_n(self, session_id: str, n: int) -> int:
         """Soft-delete the last `n` non-dropped messages for `session_id`.
@@ -832,11 +848,12 @@ class ContextStore:
                     return 0
                 ids = [int(r[0]) for r in rows]
                 placeholders = ",".join("?" for _ in ids)
-                self._conn.execute(
+                self._checked_write(
                     f"""UPDATE messages
                         SET dropped_at = ?, dropped_by = 'rewind', drop_batch_id = ?
                         WHERE id IN ({placeholders})""",
                     (now, batch_id, *ids),
+                    expected=len(ids),
                 )
                 flipped = len(ids)
                 event_ids = sorted(ids)
@@ -849,7 +866,7 @@ class ContextStore:
                         "batch_id": batch_id,
                     },
                 )
-                self._conn.execute(
+                self._checked_write(
                     """UPDATE sessions
                        SET message_count = MAX(0, message_count - ?)
                        WHERE id = ?""",
@@ -867,8 +884,8 @@ class ContextStore:
                 )
                 self._conn.execute("COMMIT")
                 return flipped
-            except Exception:
-                self._conn.execute("ROLLBACK")
+            except BaseException:
+                self._conn.rollback()
                 raise
 
     def reset(self, session_id: str, *, reason: Optional[str] = None) -> int:
@@ -901,22 +918,26 @@ class ContextStore:
                     (session_id,),
                 ).fetchone()
                 had_summary = bool(summary_row and summary_row[0])
-                cur = self._conn.execute(
+                flipped = self._conn.execute(
+                    "SELECT COUNT(*) FROM messages WHERE session_id=? AND dropped_at IS NULL",
+                    (session_id,),
+                ).fetchone()[0]
+                self._checked_write(
                     "UPDATE messages SET dropped_at=?, dropped_by='reset', "
                     "drop_batch_id=? WHERE session_id=? AND dropped_at IS NULL",
                     (now, batch_id, session_id),
+                    expected=flipped,
                 )
-                flipped = cur.rowcount or 0
                 # Reset invalidates summaries even when there are no live rows;
                 # otherwise stale summary text can survive an explicit reset.
-                self._conn.execute(
+                self._checked_write(
                     "UPDATE sessions SET summary = NULL, summary_updated_at = NULL, "
                     "summary_envelope = NULL, summary_through_message_id = NULL, "
                     "summary_revision = summary_revision + 1 WHERE id = ?",
                     (session_id,),
                 )
                 if flipped:
-                    self._conn.execute(
+                    self._checked_write(
                         "UPDATE sessions SET message_count = 0 WHERE id = ?",
                         (session_id,),
                     )
@@ -964,14 +985,14 @@ class ContextStore:
                         "count": flipped,
                     })
                     meta["reset_history"] = history[-10:]
-                    self._conn.execute(
+                    self._checked_write(
                         "UPDATE sessions SET metadata = ? WHERE id = ?",
                         (json.dumps(meta), session_id),
                     )
                 self._conn.execute("COMMIT")
                 return flipped
-            except Exception:
-                self._conn.execute("ROLLBACK")
+            except BaseException:
+                self._conn.rollback()
                 raise
 
     def get_recent(self, session_id: str, limit: int = 50) -> List[Message]:
@@ -1139,7 +1160,7 @@ class ContextStore:
             "FROM sessions WHERE id = ?",
             (session_id,),
         ).fetchone()
-        self._conn.execute(
+        self._checked_write(
             """UPDATE sessions
                SET summary = NULL, summary_envelope = NULL, summary_updated_at = NULL,
                    summary_through_message_id = NULL,
@@ -1233,7 +1254,7 @@ class ContextStore:
                 if int(live_count or 0) != len(head_ids):
                     self._conn.execute("ROLLBACK")
                     return False
-                self._conn.execute(
+                self._checked_write(
                     """UPDATE sessions
                        SET summary = ?, summary_envelope = ?, summary_updated_at = ?,
                            summary_through_message_id = ?,
@@ -1241,6 +1262,7 @@ class ContextStore:
                        WHERE id = ?""",
                     (summary, envelope_json, now, through_message_id, session_id),
                 )
+                offload_paths = []
                 if delete_summarized:
                     summarized_ids = [
                         int(r[0])
@@ -1249,15 +1271,13 @@ class ContextStore:
                             (session_id, through_message_id),
                         ).fetchall()
                     ]
-                    if summarized_ids:
-                        self._cleanup_offloads_for_messages_locked(
-                            session_id, summarized_ids
-                        )
-                    self._conn.execute(
+                    offload_paths = self._mark_offloads_deleted_locked(session_id, summarized_ids)
+                    self._checked_write(
                         "DELETE FROM messages WHERE session_id = ? AND id <= ?",
                         (session_id, through_message_id),
+                        expected=len(summarized_ids),
                     )
-                    self._conn.execute(
+                    self._checked_write(
                         """UPDATE sessions SET message_count = (
                                SELECT COUNT(*) FROM messages
                                WHERE session_id = ? AND dropped_at IS NULL
@@ -1279,10 +1299,11 @@ class ContextStore:
                         timestamp=now,
                     )
                 self._conn.execute("COMMIT")
-                return True
-            except Exception:
-                self._conn.execute("ROLLBACK")
+            except BaseException:
+                self._conn.rollback()
                 raise
+            self._remove_offload_files_locked(session_id, offload_paths)
+            return True
 
     def assemble_context(
         self,
@@ -1451,18 +1472,15 @@ class ContextStore:
                     (session_id, *params),
                 ).fetchall()
                 deleted_ids = [int(r[0]) for r in matched_rows]
-                # Clean up offload files BEFORE the row delete so a future
-                # PRAGMA foreign_keys=ON / ON DELETE CASCADE cannot drop the
-                # offload_records rows before we read their paths.
-                if deleted_ids:
-                    self._cleanup_offloads_for_messages_locked(session_id, deleted_ids)
-                cur = self._conn.execute(
+                offload_paths = self._mark_offloads_deleted_locked(session_id, deleted_ids)
+                cur = self._checked_write(
                     f"DELETE FROM messages WHERE session_id = ? AND ({where_clause})",
                     (session_id, *params),
+                    expected=len(deleted_ids),
                 )
-                deleted = int(cur.rowcount or 0)
+                deleted = cur.rowcount
                 if deleted:
-                    self._conn.execute(
+                    self._checked_write(
                         "UPDATE sessions "
                         "SET message_count = MAX(0, message_count - ?) "
                         "WHERE id = ?",
@@ -1491,10 +1509,11 @@ class ContextStore:
                         base_metadata,
                     )
                 self._conn.execute("COMMIT")
-                return deleted
-            except Exception:
-                self._conn.execute("ROLLBACK")
+            except BaseException:
+                self._conn.rollback()
                 raise
+            self._remove_offload_files_locked(session_id, offload_paths)
+            return deleted
 
     def drop_messages(self, session_id: str, msg_ids: List[int]) -> int:
         """Hard DELETE the named rows. See design §2.1."""
