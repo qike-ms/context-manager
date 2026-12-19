@@ -117,6 +117,34 @@ The MCP server exposes tools such as `ctx_health`, `ctx_append`,
 replace the host's native provider request automatically, so automatic DCP
 placeholder substitution requires host-specific request-transform hooks.
 
+## Offline tail selection (opt-in)
+
+To try the candidate, import it explicitly and pass an in-memory message
+sequence. The result is a `TailSelection`; no summary is written and no
+provider is called.
+
+```python
+from context_manager import CompactorConfig, Message
+from context_manager.evaluation.tail_candidate import select_candidate_head_tail
+
+delta = [
+    Message("user", "Earlier request"),
+    Message("user", "Check the status"),
+    Message("assistant", tool_calls=[{"id": "lookup"}]),
+    Message("user", "Include the timestamp"),
+    Message("tool", "Pending", tool_call_id="lookup"),
+]
+config = CompactorConfig(keep_verbatim_n=1)
+selection = select_candidate_head_tail(delta, config, window_size=None)
+assert selection.head == delta[:1]
+assert selection.tail == delta[1:]  # Keep both turns spanned by the tool call.
+```
+
+The active compactor does not use this selector. There is no runtime flag.
+The [#28 evaluation protocol](docs/testing/context-manager-evaluation-protocol.md)
+requires its gates to pass before any candidate can change provider context.
+Codex remains read-only/additive regardless of results.
+
 ## Public API
 
 | Symbol | What |

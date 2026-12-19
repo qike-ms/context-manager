@@ -255,11 +255,13 @@ class Compactor:
                 },
             )
             return
-        token_usage = self.store.token_usage(session_id)
+        window_size = None
+        if self.config.keep_verbatim_window_ratio is not None:
+            window_size = self.store.token_usage(session_id).window_size
         selection = select_compaction_head_tail(
             delta,
             self.config,
-            window_size=token_usage.window_size,
+            window_size=window_size,
         )
         head = selection.head
         if not head:
