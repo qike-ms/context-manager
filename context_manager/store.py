@@ -240,13 +240,39 @@ class ContextStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
-            str(self.db_path), check_same_thread=False, isolation_level=None
+            str(self.db_path), check_same_thread=False, isolation_level=None, timeout=0
         )
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.executescript(SCHEMA)
-        self._apply_migrations()
-        self._offload_policy: OffloadPolicy = OffloadPolicy()
+        try:
+            self._enable_wal()
+            # Restore sqlite3's default wait after the bounded WAL retry.
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(SCHEMA)
+            self._apply_migrations()
+            self._offload_policy: OffloadPolicy = OffloadPolicy()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _enable_wal(self) -> None:
+        # Concurrent journal mode switches can bypass SQLite's busy handler.
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", None)
+                if code is None:  # Python < 3.11
+                    locked = str(exc).partition(":")[0] in (
+                        "database is locked", "database table is locked",
+                        "database schema is locked", "database is busy",
+                    )
+                else:
+                    locked = (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                if not locked or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
 
     def connection(self) -> sqlite3.Connection:
         """Return the underlying SQLite connection for colocated extensions.
@@ -260,7 +286,9 @@ class ContextStore:
 
     def _apply_migrations(self) -> None:
         """Idempotently add columns through the latest schema version."""
-        with self._lock:
+        with self._lock, self._conn:
+            # Reserve the writer before inspecting columns, even across stores.
+            self._conn.execute("BEGIN IMMEDIATE")
             msg_cols = {
                 row[1]
                 for row in self._conn.execute("PRAGMA table_info(messages)").fetchall()
